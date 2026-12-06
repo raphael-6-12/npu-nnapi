@@ -422,8 +422,13 @@ bool load_api()
 	if (!realpath("/proc/self/exe", exe)) return g_api_err = "realpath(/proc/self/exe) failed", false;
 	std::string dir(exe);
 	dir.resize(dir.rfind('/') + 1);
-	void *core = dlopen((dir + "libtensorflowlite_jni.so").c_str(), RTLD_NOW | RTLD_GLOBAL);
-	void *gpu = core ? dlopen((dir + "libtensorflowlite_gpu_jni.so").c_str(), RTLD_NOW) : nullptr;
+	// Next to the binary (KSU module), else by name from the library path (ROM: /vendor/lib64).
+	auto load = [&](const char *name, int flags) {
+		void *h = dlopen((dir + name).c_str(), flags);
+		return h ? h : dlopen(name, flags);
+	};
+	void *core = load("libtensorflowlite_jni.so", RTLD_NOW | RTLD_GLOBAL);
+	void *gpu = core ? load("libtensorflowlite_gpu_jni.so", RTLD_NOW) : nullptr;
 	if (!gpu) return g_api_err = std::string("dlopen: ") + dlerror(), false;
 #define F(n) \
 	if (!(g_api.n = reinterpret_cast<decltype(g_api.n)>(dlsym(strncmp(#n, "TfLiteGpu", 9) ? core : gpu, #n)))) \

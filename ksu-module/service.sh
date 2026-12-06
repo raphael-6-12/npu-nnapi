@@ -20,10 +20,11 @@ ksud sepolicy patch "$(cat $MODDIR/sepolicy.rule)"
 n=0
 while [ $n -lt 5 ]; do
 	t=$(date +%s)
-	# Qualcomm's NN HAL cpu group (latency_sensitive) and the big cores: the runtime's per-inference CPU work
-	# (copies, cache maintenance) made MobileNet v1 5.6 ms on the little cores vs 4.1 ms on cores 4-7.
-	LD_LIBRARY_PATH=/system/lib64:/vendor/lib64 sh -c 'echo $$ > /dev/cpuctl/nnapi-hal/cgroup.procs; exec "$@"' sh \
-		taskset f0 $BB setuidgid system runcon u:r:vendor_hal_neuralnetworks_default:s0 $RUN/oss-hta-service
+	# /vendor/lib64/egl: TFLite's GPU library initialises EGL on load, and Mesa's libEGL_adreno needs libgallium_dri
+	# from there (run from /dev, the binary gets no sphal namespace).
+	# Qualcomm's NN HAL cpu group (latency_sensitive); the service pins itself to the big cores.
+	LD_LIBRARY_PATH=/system/lib64:/vendor/lib64:/vendor/lib64/egl sh -c 'echo $$ > /dev/cpuctl/nnapi-hal/cgroup.procs; exec "$@"' sh \
+		$BB setuidgid system runcon u:r:vendor_hal_neuralnetworks_default:s0 $RUN/oss-hta-service
 	[ $(($(date +%s) - t)) -gt 60 ] && n=0 || n=$((n + 1))
 	sleep 2
 done

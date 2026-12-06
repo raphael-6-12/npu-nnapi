@@ -13,10 +13,13 @@
 #include <android/log.h>
 
 #include <poll.h>
+#include <sched.h>
 #include <unistd.h>
 #include <sys/mman.h>
 
+#include <cerrno>
 #include <cfloat>
+#include <cstring>
 #include <chrono>
 #include <functional>
 #include <mutex>
@@ -483,6 +486,12 @@ int main()
 		LOGE("refusing to run as root; start it as the system user (see ksu-module/service.sh)");
 		return 1;
 	}
+	// Big cores (4-7) for every thread: the runtime's per-inference CPU work (copies, cache maintenance) made
+	// MobileNet v1 on the NPU 5.6 ms on the little cores vs 4.1-4.5 ms here.
+	cpu_set_t big;
+	CPU_ZERO(&big);
+	for (int c = 4; c < 8; c++) CPU_SET(c, &big);
+	if (sched_setaffinity(0, sizeof(big), &big)) LOGE("sched_setaffinity: %s", strerror(errno));
 	ABinderProcess_setThreadPoolMaxThreadCount(4);
 	ABinderProcess_startThreadPool();
 	if (!add(ndk::SharedRefBase::make<Device>(Device::NPU))) return 1;

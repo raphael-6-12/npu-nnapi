@@ -1,7 +1,7 @@
 // NNAPI model -> TFLite flatbuffer -> TFLite interpreter with the GPU delegate (OpenCL only).
 // The Adreno GPU as an NNAPI device ("oss-gpu") on any OpenCL stack, e.g. rusticl. The TFLite
 // libraries (libtensorflowlite_jni.so, libtensorflowlite_gpu_jni.so, official Apache-2.0 builds)
-// are dlopen'ed from the binary's directory, so a missing library only disables this device.
+// are dlopen'ed from the binary's directory or by name, so a missing library only disables this device.
 #pragma once
 
 #include "../core/hta.h"
