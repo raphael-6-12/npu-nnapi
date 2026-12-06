@@ -26,8 +26,10 @@ struct NnTensorDef {
 static_assert(sizeof(NnOutput) == 0x30 && sizeof(NnTensorDef) == 0x28, "hexagon_nn ABI");
 
 enum : uint32_t {
-	OP_INPUT = 0, OP_OUTPUT = 1, OP_QUANTIZED_RELU_8 = 21, OP_QUANTIZED_RELUX_8 = 23, OP_QUANTIZED_CLAMP_8 = 167,
-	OP_SUPERNODE_8X8P32TO8 = 180, OP_REQUANTIZE_8TO8 = 403,
+	OP_INPUT = 0, OP_OUTPUT = 1, OP_QUANTIZED_MATMUL_8X8TO32 = 17, OP_QUANTIZED_RELU_8 = 21, OP_QUANTIZED_RELUX_8 = 23,
+	OP_QUANTIZED_MAXPOOL_8 = 25, OP_QUANTIZED_AVGPOOL_8 = 27, OP_REQUANTIZE_32TO8 = 70, OP_QUANTIZED_ADD_8P8TO8 = 140,
+	OP_QUANTIZED_CLAMP_8 = 167, OP_QUANTIZED_BIASADD_32P32TO32 = 176, OP_SUPERNODE_8X8P32TO8 = 180,
+	OP_DEPTHWISE_SUPERNODE_8X8P32TO8 = 181, OP_REQUANTIZE_8TO8 = 403,
 };
 enum : uint32_t { PAD_NA = 0, PAD_SAME = 1, PAD_VALID = 2 };
 
@@ -109,6 +111,72 @@ bool check_conv2d(const Model &m, const Operation &op, std::string *why)
 	return true;
 }
 
+bool is_q8(const Operand &o) { return o.type == ANEURALNETWORKS_TENSOR_QUANT8_ASYMM; }
+
+// Common checks: q8 data in/out, constant scalar parameters from `first_scalar` on, act in range.
+bool check_common(const Model &m, const Operation &op, size_t first_scalar, int32_t act, const char *name, std::string *why)
+{
+	if (!is_q8(m.operands[op.inputs[0]]) || !is_q8(m.operands[op.outputs[0]]))
+		return fail(why, std::string(name) + ": input/output must be TENSOR_QUANT8_ASYMM");
+	for (size_t i = first_scalar; i < op.inputs.size(); i++)
+		if (!is_const(m.operands[op.inputs[i]])) return fail(why, std::string(name) + ": scalar parameters must be constant");
+	if (act < ANEURALNETWORKS_FUSED_NONE || act > ANEURALNETWORKS_FUSED_RELU6) return fail(why, std::string(name) + ": bad activation");
+	return true;
+}
+
+bool check_dwconv(const Model &m, const Operation &op, std::string *why)
+{
+	const auto &in = op.inputs;
+	if (in.size() != 8 && in.size() != 9 && in.size() != 11) return fail(why, "DEPTHWISE_CONV_2D: only the implicit-padding form");
+	const Operand &w = m.operands[in[1]], &b = m.operands[in[2]];
+	if (!check_common(m, op, 3, is_const(m.operands[in[7]]) ? scalar_i32(m.operands[in[7]]) : -1, "DEPTHWISE_CONV_2D", why)) return false;
+	if (!is_q8(w) || !is_const(w) || w.dims.size() != 4) return fail(why, "DEPTHWISE_CONV_2D: filter must be constant QUANT8_ASYMM");
+	if (b.type != ANEURALNETWORKS_TENSOR_INT32 || !is_const(b)) return fail(why, "DEPTHWISE_CONV_2D: bias must be constant INT32");
+	if (m.operands[in[0]].dims.size() != 4) return fail(why, "DEPTHWISE_CONV_2D: rank 4 only");
+	int32_t pad = scalar_i32(m.operands[in[3]]);
+	if (pad != ANEURALNETWORKS_PADDING_SAME && pad != ANEURALNETWORKS_PADDING_VALID) return fail(why, "DEPTHWISE_CONV_2D: bad padding scheme");
+	if (scalar_i32(m.operands[in[6]]) != 1) return fail(why, "DEPTHWISE_CONV_2D: depth multiplier must be 1");
+	if (in.size() >= 9 && scalar_i32(m.operands[in[8]])) return fail(why, "DEPTHWISE_CONV_2D: NCHW layout not supported");
+	if (in.size() == 11 && (scalar_i32(m.operands[in[9]]) != 1 || scalar_i32(m.operands[in[10]]) != 1))
+		return fail(why, "DEPTHWISE_CONV_2D: dilation not supported");
+	return true;
+}
+
+bool check_fc(const Model &m, const Operation &op, std::string *why)
+{
+	const auto &in = op.inputs;
+	if (in.size() != 4) return fail(why, "FULLY_CONNECTED: 4 inputs expected");
+	const Operand &x = m.operands[in[0]], &w = m.operands[in[1]], &b = m.operands[in[2]];
+	if (!check_common(m, op, 3, is_const(m.operands[in[3]]) ? scalar_i32(m.operands[in[3]]) : -1, "FULLY_CONNECTED", why)) return false;
+	if (!is_q8(w) || !is_const(w) || w.dims.size() != 2) return fail(why, "FULLY_CONNECTED: weights must be constant 2-D QUANT8_ASYMM");
+	if (b.type != ANEURALNETWORKS_TENSOR_INT32 || !is_const(b)) return fail(why, "FULLY_CONNECTED: bias must be constant INT32");
+	// shortcut: the NPU MatMul contracts over the last dim; inputs NNAPI would flatten differently are refused.
+	if (x.dims.empty() || x.dims.back() != w.dims[1]) return fail(why, "FULLY_CONNECTED: input's last dim must equal input_size");
+	return true;
+}
+
+bool check_pool(const Model &m, const Operation &op, const char *name, std::string *why)
+{
+	const auto &in = op.inputs;
+	if (in.size() != 7 && in.size() != 8) return fail(why, std::string(name) + ": only the implicit-padding form");
+	if (!check_common(m, op, 1, is_const(m.operands[in[6]]) ? scalar_i32(m.operands[in[6]]) : -1, name, why)) return false;
+	if (m.operands[in[0]].dims.size() != 4) return fail(why, std::string(name) + ": rank 4 only");
+	int32_t pad = scalar_i32(m.operands[in[1]]);
+	if (pad != ANEURALNETWORKS_PADDING_SAME && pad != ANEURALNETWORKS_PADDING_VALID) return fail(why, std::string(name) + ": bad padding scheme");
+	if (in.size() == 8 && scalar_i32(m.operands[in[7]])) return fail(why, std::string(name) + ": NCHW layout not supported");
+	return true;
+}
+
+bool check_add(const Model &m, const Operation &op, std::string *why)
+{
+	if (op.inputs.size() != 3) return fail(why, "ADD: 3 inputs expected");
+	if (!check_common(m, op, 2, is_const(m.operands[op.inputs[2]]) ? scalar_i32(m.operands[op.inputs[2]]) : -1, "ADD", why)) return false;
+	const Operand &a = m.operands[op.inputs[0]], &b = m.operands[op.inputs[1]];
+	if (!is_q8(b)) return fail(why, "ADD: inputs must be TENSOR_QUANT8_ASYMM");
+	if (a.dims != b.dims) return fail(why, "ADD: broadcasting not supported");
+	return true;
+}
+
 class Builder {
 public:
 	Builder(const Model &m, uint32_t g) : m_(m), g_(g) {}
@@ -129,7 +197,16 @@ public:
 		for (size_t i = 0; i < m_.operations.size(); i++) {
 			const Operation &op = m_.operations[i];
 			if (!is_supported(m_, i, err)) return false;
-			if (op.type == ANEURALNETWORKS_CONV_2D && !conv2d(op, err)) return false;
+			bool ok = false;
+			switch (op.type) {
+			case ANEURALNETWORKS_CONV_2D: ok = conv2d(op, false, err); break;
+			case ANEURALNETWORKS_DEPTHWISE_CONV_2D: ok = conv2d(op, true, err); break;
+			case ANEURALNETWORKS_FULLY_CONNECTED: ok = fc(op, err); break;
+			case ANEURALNETWORKS_AVERAGE_POOL_2D: ok = pool(op, OP_QUANTIZED_AVGPOOL_8, err); break;
+			case ANEURALNETWORKS_MAX_POOL_2D: ok = pool(op, OP_QUANTIZED_MAXPOOL_8, err); break;
+			case ANEURALNETWORKS_ADD: ok = add(op, err); break;
+			}
+			if (!ok) return false;
 		}
 
 		std::vector<NnInput> outs;
@@ -205,21 +282,49 @@ private:
 		return !check(rt().append_node(g_, *out_node, op, PAD_NA, in, n, out, 3), "activation", err);
 	}
 
-	bool conv2d(const Operation &op, std::string *err)
+	// Producer of operand `idx`; constant q8 tensors become const nodes on first use.
+	bool source(uint32_t idx, NnInput *in, std::string *err)
+	{
+		auto it = src_.find(idx);
+		if (it != src_.end()) return *in = it->second, true;
+		const Operand &o = m_.operands[idx];
+		if (!is_const(o)) return fail(err, "operand " + std::to_string(idx) + " has no producer");
+		*in = tconst(dims4(o.dims), o.value.data(), o.value.size());
+		src_[idx] = *in;
+		return true;
+	}
+
+	// Fused activation (if any) on `node`, whose output range is [mn, mx], then Requantize_8to8 into `y`.
+	bool finish(uint32_t node, int32_t act, float mn, float mx, uint32_t y, std::string *err)
+	{
+		if (act != ANEURALNETWORKS_FUSED_NONE && !activation(act, node, m_.operands[y].dims, mn, mx, &node, err)) return false;
+		return requantize_into(node, y, err);
+	}
+
+	// CONV_2D -> Supernode_8x8p32to8, DEPTHWISE_CONV_2D -> DepthwiseSupernode_8x8p32to8 (13th input: 0.f, as Qualcomm).
+	bool conv2d(const Operation &op, bool dw, std::string *err)
 	{
 		const Operand &x = m_.operands[op.inputs[0]], &w = m_.operands[op.inputs[1]], &b = m_.operands[op.inputs[2]];
 		const Operand &y = m_.operands[op.outputs[0]];
 		int32_t pad = scalar_i32(m_.operands[op.inputs[3]]);
 		int32_t sw = scalar_i32(m_.operands[op.inputs[4]]), sh = scalar_i32(m_.operands[op.inputs[5]]);
-		int32_t act = scalar_i32(m_.operands[op.inputs[6]]);
-		auto xs = src_.find(op.inputs[0]);
-		if (xs == src_.end()) return fail(err, "CONV_2D input has no producer");
+		int32_t act = scalar_i32(m_.operands[op.inputs[dw ? 7 : 6]]);
+		NnInput xs;
+		if (!source(op.inputs[0], &xs, err)) return false;
 
-		// NNAPI filter [co][fh][fw][ci] -> hexagon_nn [fh][fw][ci][co]
-		uint32_t co = w.dims[0], fh = w.dims[1], fw = w.dims[2], ci = w.dims[3];
-		std::vector<uint8_t> wt(w.value.size());
-		for (uint32_t o = 0; o < co; o++)
-			for (uint32_t i = 0; i < fh * fw * ci; i++) wt[i * co + o] = w.value[o * fh * fw * ci + i];
+		std::vector<uint32_t> wdims;
+		std::vector<uint8_t> wt;
+		if (dw) { // NNAPI [1][fh][fw][c] is already hexagon_nn [fh][fw][c][1] in memory (depth multiplier 1)
+			wdims = { w.dims[1], w.dims[2], w.dims[3], 1 };
+			wt = w.value;
+		} else { // NNAPI filter [co][fh][fw][ci] -> hexagon_nn [fh][fw][ci][co]
+			uint32_t co = w.dims[0], fh = w.dims[1], fw = w.dims[2], ci = w.dims[3];
+			wdims = { fh, fw, ci, co };
+			wt.resize(w.value.size());
+			for (uint32_t o = 0; o < co; o++)
+				for (uint32_t i = 0; i < fh * fw * ci; i++) wt[i * co + o] = w.value[o * fh * fw * ci + i];
+		}
+		uint32_t co = dw ? w.dims[3] : w.dims[0];
 
 		float xmin, xmax, wmin, wmax, ymin, ymax;
 		q8_range(x, &xmin, &xmax);
@@ -232,18 +337,95 @@ private:
 		const float bias_range = 2147483648.f * b.scale;
 		uint32_t zero = 0;
 
-		NnInput in[12] = { xs->second,
-				   tconst({ fh, fw, ci, co }, wt.data(), wt.size()),
+		NnInput in[13] = { xs,
+				   tconst(wdims, wt.data(), wt.size()),
 				   fconst(xmin), fconst(xmax), fconst(wmin), fconst(wmax),
 				   tconst({ 1, static_cast<uint32_t>(sh), static_cast<uint32_t>(sw), 1 }, &zero, sizeof(zero)),
 				   tconst({ 1, 1, 1, co }, b.value.data(), b.value.size()),
-				   fconst(-bias_range), fconst(bias_range), fconst(ymin), fconst(ymax) };
+				   fconst(-bias_range), fconst(bias_range), fconst(ymin), fconst(ymax), fconst(0.f) };
 		NnOutput out[3] = { desc(y.dims, 1), desc({}, 4), desc({}, 4) };
 		uint32_t id = next_++;
 		uint32_t hpad = pad == ANEURALNETWORKS_PADDING_SAME ? PAD_SAME : PAD_VALID;
-		if (check(rt().append_node(g_, id, OP_SUPERNODE_8X8P32TO8, hpad, in, 12, out, 3), "Supernode_8x8p32to8", err)) return false;
-		if (act != ANEURALNETWORKS_FUSED_NONE && !activation(act, id, y.dims, ymin, ymax, &id, err)) return false;
-		return requantize_into(id, op.outputs[0], err);
+		if (check(rt().append_node(g_, id, dw ? OP_DEPTHWISE_SUPERNODE_8X8P32TO8 : OP_SUPERNODE_8X8P32TO8, hpad, in,
+					   dw ? 13 : 12, out, 3), dw ? "DepthwiseSupernode_8x8p32to8" : "Supernode_8x8p32to8", err))
+			return false;
+		return finish(id, act, ymin, ymax, op.outputs[0], err);
+	}
+
+	// FULLY_CONNECTED -> QuantizedMatMul_8x8to32 + QuantizedBiasAdd_32p32to32 + Requantize_32to8 (y range).
+	bool fc(const Operation &op, std::string *err)
+	{
+		const Operand &x = m_.operands[op.inputs[0]], &w = m_.operands[op.inputs[1]], &b = m_.operands[op.inputs[2]];
+		const Operand &y = m_.operands[op.outputs[0]];
+		int32_t act = scalar_i32(m_.operands[op.inputs[3]]);
+		NnInput xs;
+		if (!source(op.inputs[0], &xs, err)) return false;
+		uint32_t n = w.dims[0], k = w.dims[1];
+		std::vector<uint8_t> wt(w.value.size()); // NNAPI [n][k] -> hexagon_nn [k][n]
+		for (uint32_t o = 0; o < n; o++)
+			for (uint32_t i = 0; i < k; i++) wt[i * n + o] = w.value[o * k + i];
+		float xmin, xmax, wmin, wmax, ymin, ymax;
+		q8_range(x, &xmin, &xmax);
+		q8_range(w, &wmin, &wmax);
+		q8_range(y, &ymin, &ymax);
+		const float bias_range = 2147483648.f * b.scale;
+
+		NnInput mm_in[6] = { xs, tconst({ 1, 1, k, n }, wt.data(), wt.size()), fconst(xmin), fconst(xmax), fconst(wmin), fconst(wmax) };
+		NnOutput o32[3] = { desc(y.dims, 4), desc({}, 4), desc({}, 4) };
+		uint32_t mm = next_++;
+		if (check(rt().append_node(g_, mm, OP_QUANTIZED_MATMUL_8X8TO32, PAD_NA, mm_in, 6, o32, 3), "QuantizedMatMul_8x8to32", err))
+			return false;
+		NnInput ba_in[6] = { { mm, 0 }, tconst({ 1, 1, 1, n }, b.value.data(), b.value.size()), { mm, 1 }, { mm, 2 },
+				     fconst(-bias_range), fconst(bias_range) };
+		uint32_t ba = next_++;
+		if (check(rt().append_node(g_, ba, OP_QUANTIZED_BIASADD_32P32TO32, PAD_NA, ba_in, 6, o32, 3), "QuantizedBiasAdd_32p32to32", err))
+			return false;
+		NnInput rq_in[5] = { { ba, 0 }, { ba, 1 }, { ba, 2 }, fconst(ymin), fconst(ymax) };
+		NnOutput o8[3] = { desc(y.dims, 1), desc({}, 4), desc({}, 4) };
+		uint32_t rq = next_++;
+		if (check(rt().append_node(g_, rq, OP_REQUANTIZE_32TO8, PAD_NA, rq_in, 5, o8, 3), "Requantize_32to8", err)) return false;
+		return finish(rq, act, ymin, ymax, op.outputs[0], err);
+	}
+
+	// AVERAGE_POOL_2D / MAX_POOL_2D -> QuantizedAvgPool_8 / QuantizedMaxPool_8 (x, min, max, window 1xHxWx1, stride 1xHxWx1).
+	bool pool(const Operation &op, uint32_t hop, std::string *err)
+	{
+		const Operand &x = m_.operands[op.inputs[0]], &y = m_.operands[op.outputs[0]];
+		int32_t pad = scalar_i32(m_.operands[op.inputs[1]]);
+		uint32_t sw = scalar_i32(m_.operands[op.inputs[2]]), sh = scalar_i32(m_.operands[op.inputs[3]]);
+		uint32_t fw = scalar_i32(m_.operands[op.inputs[4]]), fh = scalar_i32(m_.operands[op.inputs[5]]);
+		int32_t act = scalar_i32(m_.operands[op.inputs[6]]);
+		NnInput xs;
+		if (!source(op.inputs[0], &xs, err)) return false;
+		float xmin, xmax;
+		q8_range(x, &xmin, &xmax);
+		uint32_t zero = 0;
+		NnInput in[5] = { xs, fconst(xmin), fconst(xmax), tconst({ 1, fh, fw, 1 }, &zero, sizeof(zero)),
+				  tconst({ 1, sh, sw, 1 }, &zero, sizeof(zero)) };
+		NnOutput out[3] = { desc(y.dims, 1), desc({}, 4), desc({}, 4) };
+		uint32_t id = next_++;
+		if (check(rt().append_node(g_, id, hop, pad == ANEURALNETWORKS_PADDING_SAME ? PAD_SAME : PAD_VALID, in, 5, out, 3),
+			  "pool", err))
+			return false;
+		return finish(id, act, xmin, xmax, op.outputs[0], err);
+	}
+
+	// ADD -> QuantizedAdd_8p8to8 (a, b, amin, amax, bmin, bmax, ymin, ymax).
+	bool add(const Operation &op, std::string *err)
+	{
+		const Operand &a = m_.operands[op.inputs[0]], &b = m_.operands[op.inputs[1]], &y = m_.operands[op.outputs[0]];
+		int32_t act = scalar_i32(m_.operands[op.inputs[2]]);
+		NnInput as, bs;
+		if (!source(op.inputs[0], &as, err) || !source(op.inputs[1], &bs, err)) return false;
+		float amin, amax, bmin, bmax, ymin, ymax;
+		q8_range(a, &amin, &amax);
+		q8_range(b, &bmin, &bmax);
+		q8_range(y, &ymin, &ymax);
+		NnInput in[8] = { as, bs, fconst(amin), fconst(amax), fconst(bmin), fconst(bmax), fconst(ymin), fconst(ymax) };
+		NnOutput out[3] = { desc(y.dims, 1), desc({}, 4), desc({}, 4) };
+		uint32_t id = next_++;
+		if (check(rt().append_node(g_, id, OP_QUANTIZED_ADD_8P8TO8, PAD_NA, in, 8, out, 3), "QuantizedAdd_8p8to8", err)) return false;
+		return finish(id, act, ymin, ymax, op.outputs[0], err);
 	}
 
 	const Model &m_;
@@ -260,6 +442,16 @@ bool is_supported(const Model &m, size_t index, std::string *why)
 	switch (op.type) {
 	case ANEURALNETWORKS_CONV_2D:
 		return check_conv2d(m, op, why);
+	case ANEURALNETWORKS_DEPTHWISE_CONV_2D:
+		return check_dwconv(m, op, why);
+	case ANEURALNETWORKS_FULLY_CONNECTED:
+		return check_fc(m, op, why);
+	case ANEURALNETWORKS_AVERAGE_POOL_2D:
+		return check_pool(m, op, "AVERAGE_POOL_2D", why);
+	case ANEURALNETWORKS_MAX_POOL_2D:
+		return check_pool(m, op, "MAX_POOL_2D", why);
+	case ANEURALNETWORKS_ADD:
+		return check_add(m, op, why);
 	default:
 		return fail(why, "operation " + std::to_string(op.type) + " not implemented");
 	}
