@@ -1,1 +1,6 @@
 build-*
+ksu-module/bin/
+ksu-module/ovl/
+ksu-module/vendor_service_contexts
+build/
+gen/

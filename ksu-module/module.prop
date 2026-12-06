@@ -1,0 +1,6 @@
+id=oss_npu
+name=OSS NNAPI NPU (oss-hta)
+version=0.1
+versionCode=1
+author=kondors1995
+description=Open-source NNAPI AIDL device "oss-hta" for the SM8150 NPU (msm_npu + libhta_hexagon_runtime). Disable: touch /data/adb/modules/oss_npu/disable

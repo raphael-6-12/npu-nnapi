@@ -487,18 +487,22 @@ Network::~Network()
 int Network::execute(const std::vector<Buffer> &in, const std::vector<Buffer> &out)
 {
 	if (in.size() != in_dims_.size() || out.size() != out_dims_.size()) return -1;
+	auto bytes = [](const std::vector<uint32_t> &d) { return static_cast<size_t>(d[0]) * d[1] * d[2] * d[3]; };
 	std::vector<NnTensorDef> ti(in.size()), to(out.size());
 	for (size_t i = 0; i < in.size(); i++) {
 		const auto &d = in_dims_[i];
-		ti[i] = { d[0], d[1], d[2], d[3], static_cast<uint8_t *>(in[i].data), static_cast<int32_t>(in[i].size),
-			  static_cast<int32_t>(in[i].size), 0 };
+		int32_t n = static_cast<int32_t>(bytes(d));
+		if (in[i].size < bytes(d)) return -1;
+		ti[i] = { d[0], d[1], d[2], d[3], static_cast<uint8_t *>(in[i].data), n, n, 0 };
 	}
-	for (size_t i = 0; i < out.size(); i++)
+	for (size_t i = 0; i < out.size(); i++) {
+		if (out[i].size < bytes(out_dims_[i])) return -1;
 		to[i] = { 0, 0, 0, 0, static_cast<uint8_t *>(out[i].data), static_cast<int32_t>(out[i].size), 0, 0 };
+	}
 	int rc = rt().execute_new(graph_, ti.data(), ti.size(), to.data(), to.size());
 	if (rc) return rc;
 	for (size_t i = 0; i < out.size(); i++)
-		if (static_cast<size_t>(to[i].data_valid_len) != out[i].size) return -2;
+		if (static_cast<size_t>(to[i].data_valid_len) != bytes(out_dims_[i])) return -2;
 	return 0;
 }
 

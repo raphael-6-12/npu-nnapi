@@ -1,0 +1,29 @@
+#!/system/bin/sh
+# SPDX-License-Identifier: Apache-2.0
+# Run the oss-hta NNAPI service like Qualcomm's NN HAL: user system, SELinux domain vendor_hal_neuralnetworks_default
+# (NPU device access, NNAPI client binder rules). Respawns it; if it keeps crashing, withdraws the VINTF declaration,
+# because NNAPI clients wait forever for a declared instance.
+MODDIR=${0%/*}
+BB=/data/adb/ksu/bin/busybox
+RUN=/dev/oss_npu   # /data/adb is root-only; the system user execs from tmpfs
+mkdir -p $RUN
+cp -f $MODDIR/bin/oss-hta-service $RUN/
+chmod 755 $RUN $RUN/oss-hta-service
+chcon u:object_r:vendor_hal_neuralnetworks_default_exec:s0 $RUN/oss-hta-service
+
+# servicemanager caches the VINTF manifests and service_contexts: a new apex-info-list mtime makes it re-read
+# the manifests, a policy load makes it re-read the contexts (the post-fs-data mounts may come after its first read).
+touch /apex/apex-info-list.xml
+ksud sepolicy patch "$(cat $MODDIR/sepolicy.rule)"
+
+n=0
+while [ $n -lt 5 ]; do
+	t=$(date +%s)
+	LD_LIBRARY_PATH=/system/lib64:/vendor/lib64 $BB setuidgid system \
+		runcon u:r:vendor_hal_neuralnetworks_default:s0 $RUN/oss-hta-service
+	[ $(($(date +%s) - t)) -gt 60 ] && n=0 || n=$((n + 1))
+	sleep 2
+done
+log -t oss-hta "service.sh: oss-hta-service keeps exiting; withdrawing the oss-hta VINTF declaration"
+umount /vendor/etc/vintf/manifest
+touch /apex/apex-info-list.xml

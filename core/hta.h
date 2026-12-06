@@ -42,8 +42,9 @@ public:
 	// Builds and compiles the whole model for the NPU; nullptr with `err` set on failure.
 	static std::unique_ptr<Network> compile(const Model &m, std::string *err);
 	~Network();
-	// One buffer per model input/output, in model order, NNAPI (NHWC, u8) layout.
+	// One buffer per model input/output, in model order, NNAPI (NHWC, u8) layout; buffers may be larger than the tensor.
 	int execute(const std::vector<Buffer> &in, const std::vector<Buffer> &out);
+	size_t inputs() const { return in_dims_.size(); }
 
 private:
 	Network() = default;
