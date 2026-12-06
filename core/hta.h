@@ -45,11 +45,14 @@ public:
 	// One buffer per model input/output, in model order, NNAPI (NHWC, u8) layout; buffers may be larger than the tensor.
 	int execute(const std::vector<Buffer> &in, const std::vector<Buffer> &out);
 	size_t inputs() const { return in_dims_.size(); }
+	// hexagon_nn op ids and node counts of the compiled graph, for logs.
+	const std::string &summary() const { return summary_; }
 
 private:
 	Network() = default;
 	uint32_t graph_ = 0;
 	std::vector<std::vector<uint32_t>> in_dims_, out_dims_;
+	std::string summary_;
 };
 
 } // namespace hta

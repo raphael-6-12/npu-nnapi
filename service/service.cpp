@@ -402,7 +402,7 @@ private:
 		}
 		std::vector<std::vector<int32_t>> out_dims;
 		for (uint32_t i : m.outputs) out_dims.emplace_back(m.operands[i].dims.begin(), m.operands[i].dims.end());
-		LOGI("prepared %zu operations", m.operations.size());
+		LOGI("prepared %zu operations; NPU nodes:%s", m.operations.size(), net->summary().c_str());
 		cb->notify(ErrorStatus::NONE, ndk::SharedRefBase::make<PreparedModel>(std::move(net), std::move(out_dims)));
 		return ScopedAStatus::ok();
 	}

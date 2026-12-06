@@ -27,7 +27,8 @@ static_assert(sizeof(NnOutput) == 0x30 && sizeof(NnTensorDef) == 0x28, "hexagon_
 
 enum : uint32_t {
 	OP_INPUT = 0, OP_OUTPUT = 1, OP_QUANTIZED_MATMUL_8X8TO32 = 17, OP_QUANTIZED_RELU_8 = 21, OP_QUANTIZED_RELUX_8 = 23,
-	OP_QUANTIZED_MAXPOOL_8 = 25, OP_QUANTIZED_AVGPOOL_8 = 27, OP_REQUANTIZE_32TO8 = 70, OP_QUANTIZED_ADD_8P8TO8 = 140,
+	OP_QUANTIZED_MAXPOOL_8 = 25, OP_QUANTIZED_AVGPOOL_8 = 27, OP_QUANTIZED_RESHAPE = 60, OP_REQUANTIZE_32TO8 = 70,
+	OP_QUANTIZED_SOFTMAX_8 = 119, OP_QUANTIZED_ADD_8P8TO8 = 140,
 	OP_QUANTIZED_CLAMP_8 = 167, OP_QUANTIZED_BIASADD_32P32TO32 = 176, OP_SUPERNODE_8X8P32TO8 = 180,
 	OP_DEPTHWISE_SUPERNODE_8X8P32TO8 = 181, OP_REQUANTIZE_8TO8 = 403,
 };
@@ -177,6 +178,48 @@ bool check_add(const Model &m, const Operation &op, std::string *why)
 	return true;
 }
 
+bool check_reshape(const Model &m, const Operation &op, std::string *why)
+{
+	if (op.inputs.size() != 2) return fail(why, "RESHAPE: 2 inputs expected");
+	const Operand &x = m.operands[op.inputs[0]], &y = m.operands[op.outputs[0]];
+	if (!is_q8(x) || !is_q8(y)) return fail(why, "RESHAPE: input/output must be TENSOR_QUANT8_ASYMM");
+	if (!is_const(m.operands[op.inputs[1]])) return fail(why, "RESHAPE: shape must be constant");
+	if (y.dims.empty() || y.dims.size() > 4) return fail(why, "RESHAPE: output rank 1..4 only");
+	if (x.scale != y.scale || x.zero_point != y.zero_point) return fail(why, "RESHAPE: input/output quantization differ");
+	// The HTA compiler rejects graphs with no compute ("Unsupported sub graph"): claim RESHAPE only next to real ops.
+	for (const Operation &o : m.operations)
+		if (o.type != ANEURALNETWORKS_RESHAPE && o.type != op.type) return true;
+	return fail(why, "RESHAPE: graph has no compute op for the NPU");
+}
+
+bool check_softmax(const Model &m, const Operation &op, std::string *why)
+{
+	const auto &in = op.inputs;
+	if (in.size() != 2 && in.size() != 3) return fail(why, "SOFTMAX: 2 or 3 inputs expected");
+	const Operand &x = m.operands[in[0]], &y = m.operands[op.outputs[0]];
+	if (!is_q8(x) || !is_q8(y)) return fail(why, "SOFTMAX: input/output must be TENSOR_QUANT8_ASYMM");
+	if (x.dims.size() != 2 && x.dims.size() != 4) return fail(why, "SOFTMAX: rank 2 or 4 only");
+	const Operand &beta = m.operands[in[1]];
+	if (beta.type != ANEURALNETWORKS_FLOAT32 || !is_const(beta)) return fail(why, "SOFTMAX: beta must be a constant FLOAT32");
+	if (in.size() == 3) {
+		if (!is_const(m.operands[in[2]])) return fail(why, "SOFTMAX: axis must be constant");
+		int32_t axis = scalar_i32(m.operands[in[2]]);
+		if (axis != -1 && axis != static_cast<int32_t>(x.dims.size()) - 1) return fail(why, "SOFTMAX: last axis only");
+	}
+	return true;
+}
+
+// Whether clamping to the q8 range [mn, mx] already applies the fused activation (Qualcomm then emits no node).
+bool act_implied(int32_t act, float mn, float mx)
+{
+	switch (act) {
+	case ANEURALNETWORKS_FUSED_RELU: return mn >= 0.f;
+	case ANEURALNETWORKS_FUSED_RELU1: return mn >= -1.f && mx <= 1.f;
+	case ANEURALNETWORKS_FUSED_RELU6: return mn >= 0.f && mx <= 6.f;
+	default: return true;
+	}
+}
+
 class Builder {
 public:
 	Builder(const Model &m, uint32_t g) : m_(m), g_(g) {}
@@ -192,7 +235,7 @@ public:
 			src_[idx] = { next_, static_cast<uint32_t>(in_desc.size()) };
 			in_desc.push_back(desc(m_.operands[idx].dims, 1));
 		}
-		if (check(r.append_node(g_, next_++, OP_INPUT, PAD_NA, nullptr, 0, in_desc.data(), in_desc.size()), "INPUT", err)) return false;
+		if (check(add_node(next_++, OP_INPUT, PAD_NA, nullptr, 0, in_desc.data(), in_desc.size()), "INPUT", err)) return false;
 
 		for (size_t i = 0; i < m_.operations.size(); i++) {
 			const Operation &op = m_.operations[i];
@@ -205,6 +248,8 @@ public:
 			case ANEURALNETWORKS_AVERAGE_POOL_2D: ok = pool(op, OP_QUANTIZED_AVGPOOL_8, err); break;
 			case ANEURALNETWORKS_MAX_POOL_2D: ok = pool(op, OP_QUANTIZED_MAXPOOL_8, err); break;
 			case ANEURALNETWORKS_ADD: ok = add(op, err); break;
+			case ANEURALNETWORKS_RESHAPE: ok = reshape(op, err); break;
+			case ANEURALNETWORKS_SOFTMAX: ok = softmax(op, err); break;
 			}
 			if (!ok) return false;
 		}
@@ -215,7 +260,14 @@ public:
 			if (it == src_.end()) return fail(err, "model output is not produced by an operation");
 			outs.push_back(it->second);
 		}
-		return !check(r.append_node(g_, next_++, OP_OUTPUT, PAD_NA, outs.data(), outs.size(), nullptr, 0), "OUTPUT", err);
+		return !check(add_node(next_++, OP_OUTPUT, PAD_NA, outs.data(), outs.size(), nullptr, 0), "OUTPUT", err);
+	}
+
+	std::string summary() const
+	{
+		std::string s;
+		for (const auto &kv : ops_) s += " #" + std::to_string(kv.first) + "x" + std::to_string(kv.second);
+		return s;
 	}
 
 private:
@@ -233,6 +285,12 @@ private:
 	{
 		if (rc && err) *err = std::string(what) + " rejected by the HTA runtime (" + std::to_string(rc) + ")";
 		return rc != 0;
+	}
+
+	int add_node(uint32_t id, uint32_t op, uint32_t pad, const NnInput *in, uint32_t nin, const NnOutput *out, uint32_t nout)
+	{
+		ops_[op]++;
+		return rt().append_node(g_, id, op, pad, in, nin, out, nout);
 	}
 
 	NnInput fconst(float v)
@@ -258,7 +316,7 @@ private:
 		NnInput in[5] = { { node, 0 }, { node, 1 }, { node, 2 }, fconst(mn), fconst(mx) };
 		NnOutput out[3] = { desc(y.dims, 1), desc({}, 4), desc({}, 4) };
 		uint32_t id = next_++;
-		if (check(rt().append_node(g_, id, OP_REQUANTIZE_8TO8, PAD_NA, in, 5, out, 3), "Requantize_8to8", err)) return false;
+		if (check(add_node(id, OP_REQUANTIZE_8TO8, PAD_NA, in, 5, out, 3), "Requantize_8to8", err)) return false;
 		src_[y_idx] = { id, 0 };
 		return true;
 	}
@@ -279,7 +337,7 @@ private:
 		}
 		NnOutput out[3] = { desc(dims, 1), desc({}, 4), desc({}, 4) };
 		*out_node = next_++;
-		return !check(rt().append_node(g_, *out_node, op, PAD_NA, in, n, out, 3), "activation", err);
+		return !check(add_node(*out_node, op, PAD_NA, in, n, out, 3), "activation", err);
 	}
 
 	// Producer of operand `idx`; constant q8 tensors become const nodes on first use.
@@ -294,10 +352,18 @@ private:
 		return true;
 	}
 
-	// Fused activation (if any) on `node`, whose output range is [mn, mx], then Requantize_8to8 into `y`.
+	// Fused activation on `node`, whose output range is [mn, mx], then Requantize_8to8 into `y`. Like Qualcomm,
+	// skips the activation when y's range already implies it and the requantize when the ranges match.
 	bool finish(uint32_t node, int32_t act, float mn, float mx, uint32_t y, std::string *err)
 	{
-		if (act != ANEURALNETWORKS_FUSED_NONE && !activation(act, node, m_.operands[y].dims, mn, mx, &node, err)) return false;
+		float ymn, ymx;
+		q8_range(m_.operands[y], &ymn, &ymx);
+		bool act_node = !act_implied(act, ymn, ymx);
+		if (act_node && !activation(act, node, m_.operands[y].dims, mn, mx, &node, err)) return false;
+		if (!act_node && mn == ymn && mx == ymx) { // activation nodes rescale (Relu_8 -> [0, max]): always requantize after them
+			src_[y] = { node, 0 };
+			return true;
+		}
 		return requantize_into(node, y, err);
 	}
 
@@ -332,8 +398,10 @@ private:
 		q8_range(y, &ymin, &ymax);
 		// Fused activation as Qualcomm lowers it: RELU keeps y's range and adds QuantizedRelu_8; RELU6/RELU1
 		// narrow the supernode range to [0,6]/[-1,1] and add QuantizedReluX_8/QuantizedClamp_8.
-		if (act == ANEURALNETWORKS_FUSED_RELU6) ymin = 0.f, ymax = 6.f;
-		if (act == ANEURALNETWORKS_FUSED_RELU1) ymin = -1.f, ymax = 1.f;
+		if (!act_implied(act, ymin, ymax)) {
+			if (act == ANEURALNETWORKS_FUSED_RELU6) ymin = 0.f, ymax = 6.f;
+			if (act == ANEURALNETWORKS_FUSED_RELU1) ymin = -1.f, ymax = 1.f;
+		}
 		const float bias_range = 2147483648.f * b.scale;
 		uint32_t zero = 0;
 
@@ -346,7 +414,7 @@ private:
 		NnOutput out[3] = { desc(y.dims, 1), desc({}, 4), desc({}, 4) };
 		uint32_t id = next_++;
 		uint32_t hpad = pad == ANEURALNETWORKS_PADDING_SAME ? PAD_SAME : PAD_VALID;
-		if (check(rt().append_node(g_, id, dw ? OP_DEPTHWISE_SUPERNODE_8X8P32TO8 : OP_SUPERNODE_8X8P32TO8, hpad, in,
+		if (check(add_node(id, dw ? OP_DEPTHWISE_SUPERNODE_8X8P32TO8 : OP_SUPERNODE_8X8P32TO8, hpad, in,
 					   dw ? 13 : 12, out, 3), dw ? "DepthwiseSupernode_8x8p32to8" : "Supernode_8x8p32to8", err))
 			return false;
 		return finish(id, act, ymin, ymax, op.outputs[0], err);
@@ -373,17 +441,17 @@ private:
 		NnInput mm_in[6] = { xs, tconst({ 1, 1, k, n }, wt.data(), wt.size()), fconst(xmin), fconst(xmax), fconst(wmin), fconst(wmax) };
 		NnOutput o32[3] = { desc(y.dims, 4), desc({}, 4), desc({}, 4) };
 		uint32_t mm = next_++;
-		if (check(rt().append_node(g_, mm, OP_QUANTIZED_MATMUL_8X8TO32, PAD_NA, mm_in, 6, o32, 3), "QuantizedMatMul_8x8to32", err))
+		if (check(add_node(mm, OP_QUANTIZED_MATMUL_8X8TO32, PAD_NA, mm_in, 6, o32, 3), "QuantizedMatMul_8x8to32", err))
 			return false;
 		NnInput ba_in[6] = { { mm, 0 }, tconst({ 1, 1, 1, n }, b.value.data(), b.value.size()), { mm, 1 }, { mm, 2 },
 				     fconst(-bias_range), fconst(bias_range) };
 		uint32_t ba = next_++;
-		if (check(rt().append_node(g_, ba, OP_QUANTIZED_BIASADD_32P32TO32, PAD_NA, ba_in, 6, o32, 3), "QuantizedBiasAdd_32p32to32", err))
+		if (check(add_node(ba, OP_QUANTIZED_BIASADD_32P32TO32, PAD_NA, ba_in, 6, o32, 3), "QuantizedBiasAdd_32p32to32", err))
 			return false;
 		NnInput rq_in[5] = { { ba, 0 }, { ba, 1 }, { ba, 2 }, fconst(ymin), fconst(ymax) };
 		NnOutput o8[3] = { desc(y.dims, 1), desc({}, 4), desc({}, 4) };
 		uint32_t rq = next_++;
-		if (check(rt().append_node(g_, rq, OP_REQUANTIZE_32TO8, PAD_NA, rq_in, 5, o8, 3), "Requantize_32to8", err)) return false;
+		if (check(add_node(rq, OP_REQUANTIZE_32TO8, PAD_NA, rq_in, 5, o8, 3), "Requantize_32to8", err)) return false;
 		return finish(rq, act, ymin, ymax, op.outputs[0], err);
 	}
 
@@ -404,10 +472,45 @@ private:
 				  tconst({ 1, sh, sw, 1 }, &zero, sizeof(zero)) };
 		NnOutput out[3] = { desc(y.dims, 1), desc({}, 4), desc({}, 4) };
 		uint32_t id = next_++;
-		if (check(rt().append_node(g_, id, hop, pad == ANEURALNETWORKS_PADDING_SAME ? PAD_SAME : PAD_VALID, in, 5, out, 3),
+		if (check(add_node(id, hop, pad == ANEURALNETWORKS_PADDING_SAME ? PAD_SAME : PAD_VALID, in, 5, out, 3),
 			  "pool", err))
 			return false;
 		return finish(id, act, xmin, xmax, op.outputs[0], err);
+	}
+
+	// RESHAPE -> QuantizedReshape (x, 4-D shape const, min, max); NNAPI keeps the quantization.
+	bool reshape(const Operation &op, std::string *err)
+	{
+		const Operand &x = m_.operands[op.inputs[0]], &y = m_.operands[op.outputs[0]];
+		NnInput xs;
+		if (!source(op.inputs[0], &xs, err)) return false;
+		auto d = dims4(y.dims);
+		int32_t shape[4] = { (int32_t)d[0], (int32_t)d[1], (int32_t)d[2], (int32_t)d[3] };
+		float mn, mx;
+		q8_range(x, &mn, &mx);
+		NnInput in[4] = { xs, tconst({ 1, 1, 1, 4 }, shape, sizeof(shape)), fconst(mn), fconst(mx) };
+		NnOutput out[3] = { desc(y.dims, 1), desc({}, 4), desc({}, 4) };
+		uint32_t id = next_++;
+		if (check(add_node(id, OP_QUANTIZED_RESHAPE, PAD_NA, in, 4, out, 3), "QuantizedReshape", err)) return false;
+		return finish(id, ANEURALNETWORKS_FUSED_NONE, mn, mx, op.outputs[0], err);
+	}
+
+	// SOFTMAX -> QuantizedSoftmax_8 (x, min, max, beta) over the last dim; output range [0, 1].
+	bool softmax(const Operation &op, std::string *err)
+	{
+		const Operand &x = m_.operands[op.inputs[0]], &y = m_.operands[op.outputs[0]];
+		NnInput xs;
+		if (!source(op.inputs[0], &xs, err)) return false;
+		float mn, mx, beta;
+		q8_range(x, &mn, &mx);
+		memcpy(&beta, m_.operands[op.inputs[1]].value.data(), 4);
+		NnInput in[4] = { xs, fconst(mn), fconst(mx), fconst(beta) };
+		NnOutput out[3] = { desc(y.dims, 1), desc({}, 4), desc({}, 4) };
+		uint32_t id = next_++;
+		if (check(add_node(id, OP_QUANTIZED_SOFTMAX_8, PAD_NA, in, 4, out, 3), "QuantizedSoftmax_8", err)) return false;
+		float ymn, ymx; // like Qualcomm: no requantize, the softmax output goes straight to y
+		q8_range(y, &ymn, &ymx);
+		return finish(id, ANEURALNETWORKS_FUSED_NONE, ymn, ymx, op.outputs[0], err);
 	}
 
 	// ADD -> QuantizedAdd_8p8to8 (a, b, amin, amax, bmin, bmax, ymin, ymax).
@@ -424,7 +527,7 @@ private:
 		NnInput in[8] = { as, bs, fconst(amin), fconst(amax), fconst(bmin), fconst(bmax), fconst(ymin), fconst(ymax) };
 		NnOutput out[3] = { desc(y.dims, 1), desc({}, 4), desc({}, 4) };
 		uint32_t id = next_++;
-		if (check(rt().append_node(g_, id, OP_QUANTIZED_ADD_8P8TO8, PAD_NA, in, 8, out, 3), "QuantizedAdd_8p8to8", err)) return false;
+		if (check(add_node(id, OP_QUANTIZED_ADD_8P8TO8, PAD_NA, in, 8, out, 3), "QuantizedAdd_8p8to8", err)) return false;
 		return finish(id, act, ymin, ymax, op.outputs[0], err);
 	}
 
@@ -432,6 +535,7 @@ private:
 	uint32_t g_;
 	uint32_t next_ = 1;
 	std::map<uint32_t, NnInput> src_; // operand index -> producing (node, output)
+	std::map<uint32_t, int> ops_;     // hexagon_nn op -> nodes emitted
 };
 
 } // namespace
@@ -452,6 +556,10 @@ bool is_supported(const Model &m, size_t index, std::string *why)
 		return check_pool(m, op, "MAX_POOL_2D", why);
 	case ANEURALNETWORKS_ADD:
 		return check_add(m, op, why);
+	case ANEURALNETWORKS_RESHAPE:
+		return check_reshape(m, op, why);
+	case ANEURALNETWORKS_SOFTMAX:
+		return check_softmax(m, op, why);
 	default:
 		return fail(why, "operation " + std::to_string(op.type) + " not implemented");
 	}
@@ -469,7 +577,9 @@ std::unique_ptr<Network> Network::compile(const Model &m, std::string *err)
 		fail(err, "hexagon_hta_nn_init failed");
 		return nullptr;
 	}
-	if (!Builder(m, n->graph_).build(err)) return nullptr;
+	Builder b(m, n->graph_);
+	if (!b.build(err)) return nullptr;
+	n->summary_ = b.summary();
 	if (int rc = r.prepare(n->graph_)) {
 		fail(err, "hexagon_hta_nn_prepare failed (" + std::to_string(rc) + "), see logcat hta-runtime");
 		return nullptr;
