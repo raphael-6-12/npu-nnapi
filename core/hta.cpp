@@ -1,0 +1,313 @@
+// Lowering follows what Qualcomm's own NNAPI HAL emits for the same model, captured with
+// notes tools/npu/htalog.c (see notes NPU-HTA.md): e.g. CONV_2D ->
+// Supernode_8x8p32to8 + Requantize_8to8 into the output tensor's range.
+#include "hta.h"
+
+#include <android/NeuralNetworksTypes.h>
+#include <dlfcn.h>
+
+#include <algorithm>
+#include <cstring>
+#include <map>
+#include <mutex>
+
+namespace hta {
+namespace {
+
+// nnlib hexagon_nn structs (layouts verified against the runtime, 0x30 / 0x28 bytes)
+struct NnInput { uint32_t src_id, output_idx; };
+struct NnOutput { uint32_t rank, max_sizes[8], elementsize; int32_t zero_offset; float stepsize; };
+struct NnTensorDef {
+	uint32_t batches, height, width, depth;
+	uint8_t *data;
+	int32_t data_len, data_valid_len;
+	uint32_t unused;
+};
+static_assert(sizeof(NnOutput) == 0x30 && sizeof(NnTensorDef) == 0x28, "hexagon_nn ABI");
+
+enum : uint32_t {
+	OP_INPUT = 0, OP_OUTPUT = 1, OP_QUANTIZED_RELU_8 = 21, OP_QUANTIZED_RELUX_8 = 23, OP_QUANTIZED_CLAMP_8 = 167,
+	OP_SUPERNODE_8X8P32TO8 = 180, OP_REQUANTIZE_8TO8 = 403,
+};
+enum : uint32_t { PAD_NA = 0, PAD_SAME = 1, PAD_VALID = 2 };
+
+struct Runtime {
+	int (*init)(uint32_t *);
+	int (*set_config)(uint32_t, uint32_t, const void *, uint32_t);
+	int (*append_node)(uint32_t, uint32_t, uint32_t, uint32_t, const NnInput *, uint32_t, const NnOutput *, uint32_t);
+	int (*append_const)(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, const uint8_t *, uint32_t);
+	int (*prepare)(uint32_t);
+	int (*execute_new)(uint32_t, const NnTensorDef *, uint32_t, NnTensorDef *, uint32_t);
+	int (*teardown)(uint32_t);
+	bool ok = false;
+};
+
+const Runtime &rt()
+{
+	static Runtime r;
+	static std::once_flag once;
+	std::call_once(once, [] {
+		void *h = dlopen("libhta_hexagon_runtime.so", RTLD_NOW);
+		if (!h) return;
+		auto get = [h](auto &fn, const char *name) { fn = reinterpret_cast<std::remove_reference_t<decltype(fn)>>(dlsym(h, name)); return fn != nullptr; };
+		r.ok = get(r.init, "hexagon_hta_nn_init") && get(r.set_config, "hexagon_hta_nn_set_config_params") &&
+		       get(r.append_node, "hexagon_hta_nn_append_node") && get(r.append_const, "hexagon_hta_nn_append_const_node") &&
+		       get(r.prepare, "hexagon_hta_nn_prepare") && get(r.execute_new, "hexagon_hta_nn_execute_new") &&
+		       get(r.teardown, "hexagon_hta_nn_teardown");
+	});
+	return r;
+}
+
+int32_t scalar_i32(const Operand &o)
+{
+	int32_t v = 0;
+	memcpy(&v, o.value.data(), std::min(o.value.size(), sizeof(v)));
+	return v;
+}
+
+bool is_const(const Operand &o) { return !o.value.empty(); }
+
+// Real-valued range covered by a u8 asymmetric tensor.
+void q8_range(const Operand &o, float *mn, float *mx)
+{
+	*mn = (0 - o.zero_point) * o.scale;
+	*mx = (255 - o.zero_point) * o.scale;
+}
+
+// 4-D NHWC dims (lower ranks padded at the front).
+std::vector<uint32_t> dims4(const std::vector<uint32_t> &d)
+{
+	std::vector<uint32_t> r(4, 1);
+	for (size_t i = 0; i < d.size() && i < 4; i++) r[4 - d.size() + i] = d[i];
+	return r;
+}
+
+bool fail(std::string *why, const std::string &msg)
+{
+	if (why) *why = msg;
+	return false;
+}
+
+bool check_conv2d(const Model &m, const Operation &op, std::string *why)
+{
+	const auto &in = op.inputs;
+	if (in.size() != 7 && in.size() != 8 && in.size() != 10) return fail(why, "CONV_2D: only the implicit-padding form");
+	const Operand &x = m.operands[in[0]], &w = m.operands[in[1]], &b = m.operands[in[2]], &y = m.operands[op.outputs[0]];
+	if (x.type != ANEURALNETWORKS_TENSOR_QUANT8_ASYMM || y.type != ANEURALNETWORKS_TENSOR_QUANT8_ASYMM)
+		return fail(why, "CONV_2D: input/output must be TENSOR_QUANT8_ASYMM");
+	if (w.type != ANEURALNETWORKS_TENSOR_QUANT8_ASYMM || !is_const(w)) return fail(why, "CONV_2D: filter must be constant QUANT8_ASYMM");
+	if (b.type != ANEURALNETWORKS_TENSOR_INT32 || !is_const(b)) return fail(why, "CONV_2D: bias must be constant INT32");
+	if (x.dims.size() != 4 || w.dims.size() != 4 || y.dims.size() != 4) return fail(why, "CONV_2D: rank 4 only");
+	for (size_t i = 3; i < in.size(); i++)
+		if (!is_const(m.operands[in[i]])) return fail(why, "CONV_2D: scalar parameters must be constant");
+	int32_t pad = scalar_i32(m.operands[in[3]]), act = scalar_i32(m.operands[in[6]]);
+	if (pad != ANEURALNETWORKS_PADDING_SAME && pad != ANEURALNETWORKS_PADDING_VALID) return fail(why, "CONV_2D: bad padding scheme");
+	if (act < ANEURALNETWORKS_FUSED_NONE || act > ANEURALNETWORKS_FUSED_RELU6) return fail(why, "CONV_2D: bad activation");
+	if (in.size() >= 8 && scalar_i32(m.operands[in[7]])) return fail(why, "CONV_2D: NCHW layout not supported");
+	if (in.size() == 10 && (scalar_i32(m.operands[in[8]]) != 1 || scalar_i32(m.operands[in[9]]) != 1))
+		return fail(why, "CONV_2D: dilation not supported");
+	return true;
+}
+
+class Builder {
+public:
+	Builder(const Model &m, uint32_t g) : m_(m), g_(g) {}
+
+	bool build(std::string *err)
+	{
+		const Runtime &r = rt();
+		int one = 1; // the two config values Qualcomm's HAL sets on every graph
+		if (r.set_config(g_, 0, nullptr, 0) || r.set_config(g_, 1, &one, sizeof(one))) return fail(err, "set_config_params failed");
+
+		std::vector<NnOutput> in_desc;
+		for (uint32_t idx : m_.inputs) {
+			src_[idx] = { next_, static_cast<uint32_t>(in_desc.size()) };
+			in_desc.push_back(desc(m_.operands[idx].dims, 1));
+		}
+		if (check(r.append_node(g_, next_++, OP_INPUT, PAD_NA, nullptr, 0, in_desc.data(), in_desc.size()), "INPUT", err)) return false;
+
+		for (size_t i = 0; i < m_.operations.size(); i++) {
+			const Operation &op = m_.operations[i];
+			if (!is_supported(m_, i, err)) return false;
+			if (op.type == ANEURALNETWORKS_CONV_2D && !conv2d(op, err)) return false;
+		}
+
+		std::vector<NnInput> outs;
+		for (uint32_t idx : m_.outputs) {
+			auto it = src_.find(idx);
+			if (it == src_.end()) return fail(err, "model output is not produced by an operation");
+			outs.push_back(it->second);
+		}
+		return !check(r.append_node(g_, next_++, OP_OUTPUT, PAD_NA, outs.data(), outs.size(), nullptr, 0), "OUTPUT", err);
+	}
+
+private:
+	static NnOutput desc(const std::vector<uint32_t> &dims, uint32_t esize)
+	{
+		NnOutput o{};
+		o.rank = 4;
+		auto d = dims4(dims);
+		std::copy(d.begin(), d.end(), o.max_sizes);
+		o.elementsize = esize;
+		return o;
+	}
+
+	static bool check(int rc, const char *what, std::string *err)
+	{
+		if (rc && err) *err = std::string(what) + " rejected by the HTA runtime (" + std::to_string(rc) + ")";
+		return rc != 0;
+	}
+
+	NnInput fconst(float v)
+	{
+		uint32_t id = next_++;
+		rt().append_const(g_, id, 1, 1, 1, 1, reinterpret_cast<const uint8_t *>(&v), sizeof(v));
+		return { id, 0 };
+	}
+
+	NnInput tconst(const std::vector<uint32_t> &d4, const void *data, size_t len)
+	{
+		uint32_t id = next_++;
+		rt().append_const(g_, id, d4[0], d4[1], d4[2], d4[3], static_cast<const uint8_t *>(data), len);
+		return { id, 0 };
+	}
+
+	// Requantize_8to8 of (node, 0..2) into operand `y`'s range; `y` is then produced by it.
+	bool requantize_into(uint32_t node, uint32_t y_idx, std::string *err)
+	{
+		const Operand &y = m_.operands[y_idx];
+		float mn, mx;
+		q8_range(y, &mn, &mx);
+		NnInput in[5] = { { node, 0 }, { node, 1 }, { node, 2 }, fconst(mn), fconst(mx) };
+		NnOutput out[3] = { desc(y.dims, 1), desc({}, 4), desc({}, 4) };
+		uint32_t id = next_++;
+		if (check(rt().append_node(g_, id, OP_REQUANTIZE_8TO8, PAD_NA, in, 5, out, 3), "Requantize_8to8", err)) return false;
+		src_[y_idx] = { id, 0 };
+		return true;
+	}
+
+	// Fused activation node after `node`, whose output range is [mn, mx]; `*out_node` gets the new node.
+	bool activation(int32_t act, uint32_t node, const std::vector<uint32_t> &dims, float mn, float mx, uint32_t *out_node,
+			std::string *err)
+	{
+		NnInput in[5] = { { node, 0 }, fconst(mn), fconst(mx) };
+		uint32_t n = 3, op = OP_QUANTIZED_RELU_8;
+		if (act == ANEURALNETWORKS_FUSED_RELU6) {
+			in[n++] = fconst(6.f);
+			op = OP_QUANTIZED_RELUX_8;
+		} else if (act == ANEURALNETWORKS_FUSED_RELU1) {
+			in[n++] = fconst(-1.f);
+			in[n++] = fconst(1.f);
+			op = OP_QUANTIZED_CLAMP_8;
+		}
+		NnOutput out[3] = { desc(dims, 1), desc({}, 4), desc({}, 4) };
+		*out_node = next_++;
+		return !check(rt().append_node(g_, *out_node, op, PAD_NA, in, n, out, 3), "activation", err);
+	}
+
+	bool conv2d(const Operation &op, std::string *err)
+	{
+		const Operand &x = m_.operands[op.inputs[0]], &w = m_.operands[op.inputs[1]], &b = m_.operands[op.inputs[2]];
+		const Operand &y = m_.operands[op.outputs[0]];
+		int32_t pad = scalar_i32(m_.operands[op.inputs[3]]);
+		int32_t sw = scalar_i32(m_.operands[op.inputs[4]]), sh = scalar_i32(m_.operands[op.inputs[5]]);
+		int32_t act = scalar_i32(m_.operands[op.inputs[6]]);
+		auto xs = src_.find(op.inputs[0]);
+		if (xs == src_.end()) return fail(err, "CONV_2D input has no producer");
+
+		// NNAPI filter [co][fh][fw][ci] -> hexagon_nn [fh][fw][ci][co]
+		uint32_t co = w.dims[0], fh = w.dims[1], fw = w.dims[2], ci = w.dims[3];
+		std::vector<uint8_t> wt(w.value.size());
+		for (uint32_t o = 0; o < co; o++)
+			for (uint32_t i = 0; i < fh * fw * ci; i++) wt[i * co + o] = w.value[o * fh * fw * ci + i];
+
+		float xmin, xmax, wmin, wmax, ymin, ymax;
+		q8_range(x, &xmin, &xmax);
+		q8_range(w, &wmin, &wmax);
+		q8_range(y, &ymin, &ymax);
+		// Fused activation as Qualcomm lowers it: RELU keeps y's range and adds QuantizedRelu_8; RELU6/RELU1
+		// narrow the supernode range to [0,6]/[-1,1] and add QuantizedReluX_8/QuantizedClamp_8.
+		if (act == ANEURALNETWORKS_FUSED_RELU6) ymin = 0.f, ymax = 6.f;
+		if (act == ANEURALNETWORKS_FUSED_RELU1) ymin = -1.f, ymax = 1.f;
+		const float bias_range = 2147483648.f * b.scale;
+		uint32_t zero = 0;
+
+		NnInput in[12] = { xs->second,
+				   tconst({ fh, fw, ci, co }, wt.data(), wt.size()),
+				   fconst(xmin), fconst(xmax), fconst(wmin), fconst(wmax),
+				   tconst({ 1, static_cast<uint32_t>(sh), static_cast<uint32_t>(sw), 1 }, &zero, sizeof(zero)),
+				   tconst({ 1, 1, 1, co }, b.value.data(), b.value.size()),
+				   fconst(-bias_range), fconst(bias_range), fconst(ymin), fconst(ymax) };
+		NnOutput out[3] = { desc(y.dims, 1), desc({}, 4), desc({}, 4) };
+		uint32_t id = next_++;
+		uint32_t hpad = pad == ANEURALNETWORKS_PADDING_SAME ? PAD_SAME : PAD_VALID;
+		if (check(rt().append_node(g_, id, OP_SUPERNODE_8X8P32TO8, hpad, in, 12, out, 3), "Supernode_8x8p32to8", err)) return false;
+		if (act != ANEURALNETWORKS_FUSED_NONE && !activation(act, id, y.dims, ymin, ymax, &id, err)) return false;
+		return requantize_into(id, op.outputs[0], err);
+	}
+
+	const Model &m_;
+	uint32_t g_;
+	uint32_t next_ = 1;
+	std::map<uint32_t, NnInput> src_; // operand index -> producing (node, output)
+};
+
+} // namespace
+
+bool is_supported(const Model &m, size_t index, std::string *why)
+{
+	const Operation &op = m.operations[index];
+	switch (op.type) {
+	case ANEURALNETWORKS_CONV_2D:
+		return check_conv2d(m, op, why);
+	default:
+		return fail(why, "operation " + std::to_string(op.type) + " not implemented");
+	}
+}
+
+std::unique_ptr<Network> Network::compile(const Model &m, std::string *err)
+{
+	const Runtime &r = rt();
+	if (!r.ok) {
+		fail(err, "libhta_hexagon_runtime.so not available");
+		return nullptr;
+	}
+	std::unique_ptr<Network> n(new Network());
+	if (r.init(&n->graph_)) {
+		fail(err, "hexagon_hta_nn_init failed");
+		return nullptr;
+	}
+	if (!Builder(m, n->graph_).build(err)) return nullptr;
+	if (int rc = r.prepare(n->graph_)) {
+		fail(err, "hexagon_hta_nn_prepare failed (" + std::to_string(rc) + "), see logcat hta-runtime");
+		return nullptr;
+	}
+	for (uint32_t i : m.inputs) n->in_dims_.push_back(dims4(m.operands[i].dims));
+	for (uint32_t i : m.outputs) n->out_dims_.push_back(dims4(m.operands[i].dims));
+	return n;
+}
+
+Network::~Network()
+{
+	if (graph_) rt().teardown(graph_);
+}
+
+int Network::execute(const std::vector<Buffer> &in, const std::vector<Buffer> &out)
+{
+	if (in.size() != in_dims_.size() || out.size() != out_dims_.size()) return -1;
+	std::vector<NnTensorDef> ti(in.size()), to(out.size());
+	for (size_t i = 0; i < in.size(); i++) {
+		const auto &d = in_dims_[i];
+		ti[i] = { d[0], d[1], d[2], d[3], static_cast<uint8_t *>(in[i].data), static_cast<int32_t>(in[i].size),
+			  static_cast<int32_t>(in[i].size), 0 };
+	}
+	for (size_t i = 0; i < out.size(); i++)
+		to[i] = { 0, 0, 0, 0, static_cast<uint8_t *>(out[i].data), static_cast<int32_t>(out[i].size), 0, 0 };
+	int rc = rt().execute_new(graph_, ti.data(), ti.size(), to.data(), to.size());
+	if (rc) return rc;
+	for (size_t i = 0; i < out.size(); i++)
+		if (static_cast<size_t>(to[i].data_valid_len) != out[i].size) return -2;
+	return 0;
+}
+
+} // namespace hta
