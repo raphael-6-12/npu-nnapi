@@ -1,15 +1,16 @@
 #!/system/bin/sh
 # SPDX-License-Identifier: Apache-2.0
-# Run the oss-hta NNAPI service like Qualcomm's NN HAL: user system, SELinux domain vendor_hal_neuralnetworks_default
+# Run the oss-hta / oss-gpu NNAPI service like Qualcomm's NN HAL: user system, SELinux domain vendor_hal_neuralnetworks_default
 # (NPU device access, NNAPI client binder rules). Respawns it; if it keeps crashing, withdraws the VINTF declaration,
 # because NNAPI clients wait forever for a declared instance.
 MODDIR=${0%/*}
 BB=/data/adb/ksu/bin/busybox
 RUN=/dev/oss_npu   # /data/adb is root-only; the system user execs from tmpfs
 mkdir -p $RUN
-cp -f $MODDIR/bin/oss-hta-service $RUN/
-chmod 755 $RUN $RUN/oss-hta-service
-chcon u:object_r:vendor_hal_neuralnetworks_default_exec:s0 $RUN/oss-hta-service
+# the service and the TFLite libraries oss-gpu dlopens from the binary's directory
+cp -f $MODDIR/bin/oss-hta-service $MODDIR/bin/libtensorflowlite*.so $RUN/
+chmod 755 $RUN $RUN/*
+chcon u:object_r:vendor_hal_neuralnetworks_default_exec:s0 $RUN/*
 
 # servicemanager caches the VINTF manifests and service_contexts: a new apex-info-list mtime makes it re-read
 # the manifests, a policy load makes it re-read the contexts (the post-fs-data mounts may come after its first read).

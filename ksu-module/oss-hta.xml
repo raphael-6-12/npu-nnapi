@@ -3,5 +3,6 @@
         <name>android.hardware.neuralnetworks</name>
         <version>4</version>
         <fqname>IDevice/oss-hta</fqname>
+        <fqname>IDevice/oss-gpu</fqname>
     </hal>
 </manifest>

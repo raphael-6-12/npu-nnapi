@@ -1,6 +1,8 @@
-// android.hardware.neuralnetworks AIDL (V4) IDevice "oss-hta" on the hta core: the SM8150 NPU as a
-// system NNAPI device, found by every NNAPI client (TFLite NNAPI delegate, apps) like qti-hta.
+// android.hardware.neuralnetworks AIDL (V4) IDevices "oss-hta" (the SM8150 NPU, hta core) and "oss-gpu"
+// (the Adreno GPU through TFLite's GPU delegate on OpenCL, gpu/tfl): system NNAPI devices, found by every
+// NNAPI client (TFLite NNAPI delegate, apps) like Qualcomm's qti-hta / qti-gpu.
 #include "../core/hta.h"
+#include "../gpu/tfl.h"
 
 #include <aidl/android/hardware/neuralnetworks/BnBurst.h>
 #include <aidl/android/hardware/neuralnetworks/BnDevice.h>
@@ -16,6 +18,7 @@
 
 #include <cfloat>
 #include <chrono>
+#include <functional>
 #include <mutex>
 
 using namespace aidl::android::hardware::neuralnetworks;
@@ -24,12 +27,12 @@ using aidl::android::hardware::common::MappableFile;
 using ndk::ScopedAStatus;
 using ndk::ScopedFileDescriptor;
 
-#define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "oss-hta", __VA_ARGS__)
-#define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "oss-hta", __VA_ARGS__)
+#define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "oss-nnapi", __VA_ARGS__)
+#define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "oss-nnapi", __VA_ARGS__)
 
 namespace {
 
-constexpr char kInstance[] = "android.hardware.neuralnetworks.IDevice/oss-hta";
+constexpr char kInstancePrefix[] = "android.hardware.neuralnetworks.IDevice/";
 
 ScopedAStatus error(ErrorStatus s, const std::string &msg)
 {
@@ -149,17 +152,24 @@ int64_t now_ns()
 	return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
+size_t elem_bytes(int32_t type)
+{
+	return type == static_cast<int32_t>(OperandType::TENSOR_FLOAT32) || type == static_cast<int32_t>(OperandType::TENSOR_INT32) ? 4 : 1;
+}
+
+using ExecFn = std::function<int(const std::vector<hta::Buffer> &, const std::vector<hta::Buffer> &)>;
+
 class PreparedModel : public BnPreparedModel {
 public:
-	PreparedModel(std::unique_ptr<hta::Network> net, std::vector<std::vector<int32_t>> out_dims)
-		: net_(std::move(net)), out_dims_(std::move(out_dims)) {}
+	PreparedModel(ExecFn exec, size_t n_in, std::vector<std::vector<int32_t>> out_dims, std::vector<size_t> out_elem)
+		: exec_(std::move(exec)), n_in_(n_in), out_dims_(std::move(out_dims)), out_elem_(std::move(out_elem)) {}
 
 	ScopedAStatus run(BoundRequest &b, bool timing, ExecutionResult *res)
 	{
 		if (b.in.size() != net_inputs() || b.out.size() != out_dims_.size()) return error(ErrorStatus::INVALID_ARGUMENT, "request arity");
 		res->outputSufficientSize = true;
 		for (size_t i = 0; i < out_dims_.size(); i++) {
-			size_t need = 1;
+			size_t need = out_elem_[i];
 			for (int32_t d : out_dims_[i]) need *= d;
 			bool ok = b.out[i].size >= need;
 			res->outputSufficientSize &= ok;
@@ -171,9 +181,9 @@ public:
 		int rc;
 		{
 			std::lock_guard<std::mutex> l(mu_); // one execution at a time per graph
-			rc = net_->execute(b.in, b.out);
+			rc = exec_(b.in, b.out);
 		}
-		if (rc) return error(ErrorStatus::GENERAL_FAILURE, "NPU execution failed (" + std::to_string(rc) + ")");
+		if (rc) return error(ErrorStatus::GENERAL_FAILURE, "execution failed (" + std::to_string(rc) + ")");
 		if (timing) res->timing = { now_ns() - t0, now_ns() - t0 };
 		return ScopedAStatus::ok();
 	}
@@ -208,11 +218,13 @@ public:
 	ScopedAStatus configureExecutionBurst(std::shared_ptr<IBurst> *ret) override;
 	ScopedAStatus createReusableExecution(const Request &r, const ExecutionConfig &c, std::shared_ptr<IExecution> *ret) override;
 
-	size_t net_inputs() const { return net_->inputs(); }
+	size_t net_inputs() const { return n_in_; }
 
 private:
-	std::unique_ptr<hta::Network> net_;
+	ExecFn exec_;
+	size_t n_in_;
 	std::vector<std::vector<int32_t>> out_dims_;
+	std::vector<size_t> out_elem_;
 	std::mutex mu_;
 };
 
@@ -315,6 +327,10 @@ ScopedAStatus PreparedModel::createReusableExecution(const Request &r, const Exe
 
 class Device : public BnDevice {
 public:
+	enum Kind { NPU, GPU };
+	explicit Device(Kind k) : kind_(k) {}
+	const char *name() const { return kind_ == NPU ? "oss-hta" : "oss-gpu"; }
+
 	ScopedAStatus allocate(const BufferDesc &, const std::vector<IPreparedModelParcel> &, const std::vector<BufferRole> &,
 			       const std::vector<BufferRole> &, DeviceBuffer *) override
 	{
@@ -324,14 +340,28 @@ public:
 	ScopedAStatus getCapabilities(Capabilities *c) override
 	{
 		const PerformanceInfo slow{ FLT_MAX, FLT_MAX }, fast{ 0.1f, 0.1f }; // CPU is 1.0; quant8 graphs go to the NPU
-		c->relaxedFloat32toFloat16PerformanceScalar = slow;
-		c->relaxedFloat32toFloat16PerformanceTensor = slow;
 		c->ifPerformance = slow;
 		c->whilePerformance = slow;
-		// Sorted by type; types not listed count as FLT_MAX.
-		c->operandPerformance = { { OperandType::INT32, fast },
-					  { OperandType::TENSOR_INT32, fast },
-					  { OperandType::TENSOR_QUANT8_ASYMM, fast } };
+		if (kind_ == NPU) {
+			c->relaxedFloat32toFloat16PerformanceScalar = slow;
+			c->relaxedFloat32toFloat16PerformanceTensor = slow;
+			// Sorted by type; types not listed count as FLT_MAX.
+			c->operandPerformance = { { OperandType::INT32, fast },
+						  { OperandType::TENSOR_INT32, fast },
+						  { OperandType::TENSOR_QUANT8_ASYMM, fast } };
+			return ScopedAStatus::ok();
+		}
+		// GPU: float models; quant8 too, but slower than the NPU so the runtime prefers oss-hta for those.
+		const PerformanceInfo f{ 0.3f, 0.3f }, h{ 0.2f, 0.2f }, q{ 0.6f, 0.6f };
+		c->relaxedFloat32toFloat16PerformanceScalar = h;
+		c->relaxedFloat32toFloat16PerformanceTensor = h;
+		c->operandPerformance = { { OperandType::FLOAT32, f },
+					  { OperandType::INT32, f },
+					  { OperandType::TENSOR_FLOAT32, f },
+					  { OperandType::TENSOR_INT32, f },
+					  { OperandType::TENSOR_QUANT8_ASYMM, q },
+					  { OperandType::BOOL, f },
+					  { OperandType::TENSOR_QUANT8_ASYMM_SIGNED, q } };
 		return ScopedAStatus::ok();
 	}
 
@@ -353,19 +383,20 @@ public:
 		std::string err;
 		ret->assign(model.main.operations.size(), false);
 		if (!convert(model, &m, &err)) return error(ErrorStatus::INVALID_ARGUMENT, err);
-		for (size_t i = 0; i < m.operations.size(); i++) (*ret)[i] = hta::is_supported(m, i);
+		for (size_t i = 0; i < m.operations.size(); i++)
+			(*ret)[i] = kind_ == NPU ? hta::is_supported(m, i) : tfl::available(nullptr) && tfl::is_supported(m, i);
 		return ScopedAStatus::ok();
 	}
 
 	ScopedAStatus getType(DeviceType *t) override
 	{
-		*t = DeviceType::ACCELERATOR;
+		*t = kind_ == NPU ? DeviceType::ACCELERATOR : DeviceType::GPU;
 		return ScopedAStatus::ok();
 	}
 
 	ScopedAStatus getVersionString(std::string *v) override
 	{
-		*v = "oss-hta-0.1";
+		*v = std::string(name()) + "-0.1";
 		return ScopedAStatus::ok();
 	}
 
@@ -394,19 +425,53 @@ private:
 		if (!cb) return error(ErrorStatus::INVALID_ARGUMENT, "no callback");
 		hta::Model m;
 		std::string err;
-		std::unique_ptr<hta::Network> net;
-		if (convert(model, &m, &err)) net = hta::Network::compile(m, &err);
-		if (!net) {
+		ExecFn exec;
+		size_t n_in = 0;
+		if (convert(model, &m, &err)) {
+			if (kind_ == NPU) {
+				std::shared_ptr<hta::Network> net = hta::Network::compile(m, &err);
+				if (net) {
+					LOGI("oss-hta: prepared %zu operations; NPU nodes:%s", m.operations.size(), net->summary().c_str());
+					n_in = net->inputs();
+					exec = [net](const auto &in, const auto &out) { return net->execute(in, out); };
+				}
+			} else {
+				std::shared_ptr<tfl::Network> net = tfl::Network::compile(m, model.relaxComputationFloat32toFloat16, &err);
+				if (net) {
+					LOGI("oss-gpu: prepared %zu operations", m.operations.size());
+					n_in = net->inputs();
+					exec = [net](const auto &in, const auto &out) { return net->execute(in, out); };
+				}
+			}
+		}
+		if (!exec) {
 			cb->notify(ErrorStatus::GENERAL_FAILURE, nullptr);
-			return error(ErrorStatus::GENERAL_FAILURE, "prepareModel: " + err);
+			return error(ErrorStatus::GENERAL_FAILURE, std::string(name()) + " prepareModel: " + err);
 		}
 		std::vector<std::vector<int32_t>> out_dims;
-		for (uint32_t i : m.outputs) out_dims.emplace_back(m.operands[i].dims.begin(), m.operands[i].dims.end());
-		LOGI("prepared %zu operations; NPU nodes:%s", m.operations.size(), net->summary().c_str());
-		cb->notify(ErrorStatus::NONE, ndk::SharedRefBase::make<PreparedModel>(std::move(net), std::move(out_dims)));
+		std::vector<size_t> out_elem;
+		for (uint32_t i : m.outputs) {
+			out_dims.emplace_back(m.operands[i].dims.begin(), m.operands[i].dims.end());
+			out_elem.push_back(elem_bytes(m.operands[i].type));
+		}
+		cb->notify(ErrorStatus::NONE, ndk::SharedRefBase::make<PreparedModel>(std::move(exec), n_in, std::move(out_dims), std::move(out_elem)));
 		return ScopedAStatus::ok();
 	}
+
+	Kind kind_;
 };
+
+bool add(std::shared_ptr<Device> dev)
+{
+	std::string inst = std::string(kInstancePrefix) + dev->name();
+	binder_exception_t rc = AServiceManager_addService(dev->asBinder().get(), inst.c_str());
+	if (rc != EX_NONE) {
+		LOGE("addService(%s) failed: %d", inst.c_str(), rc);
+		return false;
+	}
+	LOGI("registered %s", inst.c_str());
+	return true;
+}
 
 } // namespace
 
@@ -420,13 +485,11 @@ int main()
 	}
 	ABinderProcess_setThreadPoolMaxThreadCount(4);
 	ABinderProcess_startThreadPool();
-	auto dev = ndk::SharedRefBase::make<Device>();
-	binder_exception_t rc = AServiceManager_addService(dev->asBinder().get(), kInstance);
-	if (rc != EX_NONE) {
-		LOGE("addService(%s) failed: %d", kInstance, rc);
-		return 1;
-	}
-	LOGI("registered %s", kInstance);
+	if (!add(ndk::SharedRefBase::make<Device>(Device::NPU))) return 1;
+	std::string err;
+	// Always registered (clients wait for every declared instance); without TFLite it supports no operations.
+	if (!tfl::available(&err)) LOGE("oss-gpu: TFLite not loaded, no operations supported: %s", err.c_str());
+	add(ndk::SharedRefBase::make<Device>(Device::GPU));
 	ABinderProcess_joinThreadPool();
 	return 1;
 }

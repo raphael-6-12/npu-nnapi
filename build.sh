@@ -24,6 +24,25 @@ for f in $(find gen/src -name '*.cpp'); do
 	[ "$o" -nt "$f" ] || $CXX -Ithird_party/include -Igen/include -c $f -o $o &
 done
 wait
-$CXX -Ithird_party/include -Igen/include -o build-oss-hta-service service/service.cpp core/hta.cpp build/obj/*.o \
+# oss-gpu: official TFLite 2.16.1 Android builds (Apache-2.0; C API + GPU delegate), the matching schema and flatbuffers.
+T=third_party/tflite
+if [ ! -f $T/.done ]; then
+	mkdir -p $T && (
+		cd $T
+		for a in tensorflow-lite tensorflow-lite-gpu; do
+			curl -sfL -o $a.aar https://repo1.maven.org/maven2/org/tensorflow/$a/2.16.1/$a-2.16.1.aar
+			unzip -qo $a.aar 'jni/arm64-v8a/*' 'headers/*' -d $a
+		done
+		curl -sfL -o schema_generated.h https://raw.githubusercontent.com/tensorflow/tensorflow/v2.16.1/tensorflow/lite/schema/schema_generated.h
+		curl -sfL https://github.com/google/flatbuffers/archive/refs/tags/v23.5.26.tar.gz | tar xz flatbuffers-23.5.26/include
+		for h in core/async/c/types.h core/c/registration_external.h; do # included by c_api.h, not in the AAR
+			mkdir -p extra/tensorflow/lite/$(dirname $h)
+			curl -sfL -o extra/tensorflow/lite/$h https://raw.githubusercontent.com/tensorflow/tensorflow/v2.16.1/tensorflow/lite/$h
+		done
+	) && touch $T/.done
+fi
+TFI="-I$T -I$T/flatbuffers-23.5.26/include -I$T/tensorflow-lite/headers -I$T/tensorflow-lite-gpu/headers -I$T/extra"
+$CXX -Ithird_party/include -Igen/include $TFI -o build-oss-hta-service service/service.cpp core/hta.cpp gpu/tfl.cpp build/obj/*.o \
 	-Lbuild/devlib -lbinder_ndk -llog -ldl
 mkdir -p ksu-module/bin && cp build-oss-hta-service ksu-module/bin/oss-hta-service
+cp $T/tensorflow-lite/jni/arm64-v8a/libtensorflowlite_jni.so $T/tensorflow-lite-gpu/jni/arm64-v8a/libtensorflowlite_gpu_jni.so ksu-module/bin/
