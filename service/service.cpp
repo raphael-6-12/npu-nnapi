@@ -342,20 +342,27 @@ public:
 
 	ScopedAStatus getCapabilities(Capabilities *c) override
 	{
-		const PerformanceInfo slow{ FLT_MAX, FLT_MAX }, fast{ 0.1f, 0.1f }; // CPU is 1.0; quant8 graphs go to the NPU
+		// The runtime gives each operation to the device with the lowest execTime for its
+		// operand type, so these are ordered against Qualcomm's HAL on the same phone
+		// (TFLite MobileNet v1 quant, ms -> advertised): qti-dsp 3.3 -> 1.1, oss-hta 4.3 -> 0.6,
+		// qti-default 5.0 -> 0.7, qti-hta 5.1 -> 1.1, oss-gpu on rusticl 8.8 -> 1.25.
+		// Underselling the GPU keeps quant8 ops off it: claiming 0.6 there split
+		// EfficientNet-Lite0 int8 into 21 partitions (37 ms instead of 5 ms on qti-default).
+		const PerformanceInfo slow{ FLT_MAX, FLT_MAX }, npu{ 0.6f, 0.6f };
 		c->ifPerformance = slow;
 		c->whilePerformance = slow;
 		if (kind_ == NPU) {
 			c->relaxedFloat32toFloat16PerformanceScalar = slow;
 			c->relaxedFloat32toFloat16PerformanceTensor = slow;
 			// Sorted by type; types not listed count as FLT_MAX.
-			c->operandPerformance = { { OperandType::INT32, fast },
-						  { OperandType::TENSOR_INT32, fast },
-						  { OperandType::TENSOR_QUANT8_ASYMM, fast } };
+			c->operandPerformance = { { OperandType::INT32, npu },
+						  { OperandType::TENSOR_INT32, npu },
+						  { OperandType::TENSOR_QUANT8_ASYMM, npu } };
 			return ScopedAStatus::ok();
 		}
-		// GPU: float models; quant8 too, but slower than the NPU so the runtime prefers oss-hta for those.
-		const PerformanceInfo f{ 0.3f, 0.3f }, h{ 0.2f, 0.2f }, q{ 0.6f, 0.6f };
+		// GPU: float models (no other float device works here: qti-gpu needs Qualcomm's OpenCL);
+		// quant8 only where nothing faster claims the operation.
+		const PerformanceInfo f{ 0.3f, 0.3f }, h{ 0.2f, 0.2f }, q{ 1.25f, 1.25f };
 		c->relaxedFloat32toFloat16PerformanceScalar = h;
 		c->relaxedFloat32toFloat16PerformanceTensor = h;
 		c->operandPerformance = { { OperandType::FLOAT32, f },
