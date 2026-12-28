@@ -31,3 +31,4 @@ CONV_2D, DEPTHWISE_CONV_2D, FULLY_CONNECTED, AVERAGE_POOL_2D, MAX_POOL_2D, ADD, 
 axis), CONCATENATION, MEAN, PAD, LOGISTIC, TANH, RELU, RELU6, HARD_SWISH. Per-channel weights are not supported yet.
 
 Without the service: `LD_LIBRARY_PATH=/vendor/lib64 LD_PRELOAD=$PWD/libnnapi_hta.so ./nnbench oss-hta 8`.
+
